@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 850 460" font-family="'PingFang SC','Microsoft YaHei',sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#1a1a2e"/>
+      <stop offset="100%" style="stop-color:#16213e"/>
+    </linearGradient>
+    <linearGradient id="mixed" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" style="stop-color:#e94560"/>
+      <stop offset="33%" style="stop-color:#f0c040"/>
+      <stop offset="66%" style="stop-color:#4ecca3"/>
+      <stop offset="100%" style="stop-color:#533483"/>
+    </linearGradient>
+    <filter id="sh"><feDropShadow dx="0" dy="2" stdDeviation="3" flood-opacity="0.3"/></filter>
+  </defs>
+
+  <rect width="850" height="460" rx="12" fill="url(#bg)"/>
+
+  <text x="425" y="34" text-anchor="middle" fill="#f0c040" font-size="20" font-weight="bold">✂️ 分裂 (Fission) → 🔄 重组 (Reorganization)</text>
+  <text x="425" y="56" text-anchor="middle" fill="#888" font-size="12">知识卡片从"混杂→专注→聚合"的自我组织过程</text>
+
+  <!-- Phase 1: Mixed Card -->
+  <text x="80" y="100" fill="#e94560" font-size="14" font-weight="bold">第 1 步：初始状态 — 知识混在一起</text>
+  <rect x="80" y="110" width="690" height="55" rx="10" fill="url(#mixed)" filter="url(#sh)" opacity="0.9"/>
+  <text x="425" y="132" text-anchor="middle" fill="#fff" font-size="13" font-weight="bold">📄 project.md — 认证方案 + 性能调优 + Bug记录 + API规范 全部混在一张卡片里</text>
+  <text x="425" y="152" text-anchor="middle" fill="rgba(255,255,255,0.7)" font-size="11">LLM 判断：这张卡内容太杂了，不同主题混在一起，找起来低效</text>
+
+  <!-- Arrow down -->
+  <text x="425" y="190" text-anchor="middle" fill="#e94560" font-size="28">⬇</text>
+
+  <!-- Phase 2: Fission -->
+  <text x="80" y="220" fill="#4ecca3" font-size="14" font-weight="bold">第 2 步：分裂 (Fission) — 1→N，打散成独立卡片</text>
+
+  <rect x="50" y="235" width="165" height="70" rx="8" fill="#fff" stroke="#4ecca3" stroke-width="2" filter="url(#sh)"/>
+  <rect x="50" y="235" width="165" height="24" rx="8" fill="#4ecca3"/>
+  <text x="132" y="251" text-anchor="middle" fill="#fff" font-size="12" font-weight="bold">认证系统</text>
+  <text x="62" y="272" fill="#333" font-size="10">JWT · RS256 · Session</text>
+  <text x="62" y="288" fill="#999" font-size="9">auth.md</text>
+
+  <rect x="235" y="235" width="165" height="70" rx="8" fill="#fff" stroke="#4ecca3" stroke-width="2" filter="url(#sh)"/>
+  <rect x="235" y="235" width="165" height="24" rx="8" fill="#4ecca3"/>
+  <text x="317" y="251" text-anchor="middle" fill="#fff" font-size="12" font-weight="bold">性能调优</text>
+  <text x="247" y="272" fill="#333" font-size="10">Redis · 慢查询 · CDN</text>
+  <text x="247" y="288" fill="#999" font-size="9">perf.md</text>
+
+  <rect x="420" y="235" width="165" height="70" rx="8" fill="#fff" stroke="#4ecca3" stroke-width="2" filter="url(#sh)"/>
+  <rect x="420" y="235" width="165" height="24" rx="8" fill="#4ecca3"/>
+  <text x="502" y="251" text-anchor="middle" fill="#fff" font-size="12" font-weight="bold">已知Bug</text>
+  <text x="432" y="272" fill="#333" font-size="10">Token吊销 · 上传超时</text>
+  <text x="432" y="288" fill="#999" font-size="9">bugs.md</text>
+
+  <rect x="605" y="235" width="165" height="70" rx="8" fill="#fff" stroke="#4ecca3" stroke-width="2" filter="url(#sh)"/>
+  <rect x="605" y="235" width="165" height="24" rx="8" fill="#4ecca3"/>
+  <text x="687" y="251" text-anchor="middle" fill="#fff" font-size="12" font-weight="bold">API规范</text>
+  <text x="617" y="272" fill="#333" font-size="10">RESTful · GraphQL</text>
+  <text x="617" y="288" fill="#999" font-size="9">api.md</text>
+
+  <text x="425" y="325" text-anchor="middle" fill="#888" font-size="11">❌ 旧卡片 project.md 已被删除</text>
+
+  <!-- Arrow down -->
+  <text x="425" y="350" text-anchor="middle" fill="#533483" font-size="28">⬇</text>
+
+  <!-- Phase 3: Reorganization -->
+  <text x="80" y="380" fill="#533483" font-size="14" font-weight="bold">第 3 步：重组 (Reorganization) — N→M，同类主题合并</text>
+
+  <rect x="120" y="395" width="280" height="52" rx="8" fill="#fff" stroke="#533483" stroke-width="2" filter="url(#sh)"/>
+  <rect x="120" y="395" width="280" height="22" rx="8" fill="#533483"/>
+  <text x="260" y="410" text-anchor="middle" fill="#fff" font-size="12" font-weight="bold">认证与安全（合并后）</text>
+  <text x="132" y="433" fill="#333" font-size="10">auth.md + 登录流程 + 权限模型 → 一张卡片</text>
+
+  <rect x="450" y="395" width="280" height="52" rx="8" fill="#fff" stroke="#533483" stroke-width="2" filter="url(#sh)"/>
+  <rect x="450" y="395" width="280" height="22" rx="8" fill="#533483"/>
+  <text x="590" y="410" text-anchor="middle" fill="#fff" font-size="12" font-weight="bold">接口规范（合并后）</text>
+  <text x="462" y="433" fill="#333" font-size="10">api.md + 数据模型 + 错误码 → 一张卡片</text>
+
+  <!-- Convergence note -->
+  <text x="425" y="470" text-anchor="middle" fill="#f0c040" font-size="11">🔄 反复分裂→重组循环后，知识分组自然收敛到最优状态</text>
+</svg>

@@ -1,0 +1,840 @@
+# 任务委派路由规范 (Delegation Routing)
+
+> **文档版本**: v3.0
+> **适用范围**: longhaul-harness Skill 的任务委派路由层
+> **设计原则**: 平台无关、宿主自主、文件驱动
+> **最后更新**: 2026-04-13
+
+---
+
+## 1. 设计原则
+
+### 1.1 核心变化（v2 → v3）
+
+v3 版本的核心变化是**委派机制的平台抽象化**：
+
+| 维度 | v2（旧） | v3（新） |
+|------|---------|---------|
+| 通道定义 | 硬编码三个通道（Native/ACP/CLI） | 抽象为 DispatchAdapter 接口 |
+| 平台耦合 | OpenClaw ACP 作为核心通道 | 平台特性降级为"适配器扩展" |
+| 分派方式 | Skill 指定使用哪个通道 | 宿主 Agent 自主选择分派方式 |
+| 上下文传递 | 通过 prompt 传递大量上下文 | 通过文件传递上下文 |
+| 核心关注 | "用哪种通道分派" | "确保 subagent 隔离执行" |
+
+### 1.2 设计原则
+
+1. **平台无关**：Skill 不绑定任何特定平台，不硬编码平台命令
+2. **宿主自主**：宿主 Agent 自行决定分派方式，Skill 只定义"做什么"
+3. **文件驱动**：委派上下文通过文件传递，不走 LLM 上下文窗口
+4. **Subagent 隔离**：每个任务在隔离的 subagent 中执行，保护 main agent 上下文
+
+---
+
+## 2. DispatchAdapter 接口
+
+### 2.1 接口定义
+
+委派路由的核心是一个平台无关的适配器接口：
+
+```
+DispatchAdapter:
+  detect()                              → 检测当前平台可用的分派方式
+  dispatch(taskId, contextPath)          → 分派任务给 subagent
+  monitor(taskId)                        → 检查任务执行状态
+  recover(taskId, contextPath)           → 恢复中断的任务
+  cancel(taskId)                         → 取消任务
+  isAvailable()                          → 是否可用（ACP/CLI 等需要检测配置）
+  priority()                             → 优先级（数字越小越优先）
+```
+
+### 2.2 调用约定
+
+所有适配器必须遵循以下约定：
+
+| 约定 | 说明 |
+|------|------|
+| **输入**：contextPath | 指向 `.longhaul/dispatch/{taskId}/` 目录的路径 |
+| **输出**：status.json | Subagent 完成后写入 status.json |
+| **通信**：文件 | Main agent 与 subagent 仅通过文件通信 |
+| **隔离**：上下文独立 | Subagent 拥有独立的上下文，不与 main agent 共享 |
+| **强制委派**：non-trivial 任务必须委派 | 主 Agent 不执行会产生大量过程上下文的操作 |
+
+### 2.3 适配器优先级
+
+```
+优先级检测流程（自动执行，无需用户干预）：
+
+function detectAndSelect(userSpecifiedTarget = null):
+    adapters = []
+
+    # 1. 原生子代理（最高优先级）
+    if hasNativeSubagent():
+        adapters.append({ name: "NativeSubagent", priority: 1 })
+
+    # 2. ACP 协议（跨平台委派）
+    if hasACP():
+        adapters.append({ name: "ACP", priority: 2 })
+
+    # 3. CLI 调用（兜底）
+    if hasCLI():
+        adapters.append({ name: "CLI", priority: 3 })
+
+    # 4. 如果用户指定了委派目标，调整优先级
+    if userSpecifiedTarget:
+        target = parseTarget(userSpecifiedTarget)  # e.g. "claude-code"
+        matched = adapters.find(a => a.name matches target)
+        if matched:
+            matched.priority = 0  # 提升到最高优先级
+        else:
+            # 尝试通过 ACP 或 CLI 到达目标
+            if hasACP(target):
+                adapters.prepend({ name: "ACP", target, priority: 0 })
+            elif hasCLI(target):
+                adapters.prepend({ name: "CLI", target, priority: 0 })
+
+    # 5. 按优先级排序，返回第一个可用的
+    adapters.sort(by: priority)
+    return adapters.find(a => a.isAvailable())
+```
+
+---
+
+## 3. 文件驱动委派协议
+
+### 3.1 目录结构
+
+```
+.longhaul/dispatch/
+└── {task-id}/
+    ├── context.md          # 委派上下文（main → subagent）
+    ├── task.json           # 结构化任务数据
+    ├── constraints.md      # 约束条件
+    ├── result.md           # 执行结果（subagent → main）
+    └── status.json         # 状态信号（subagent → main）
+```
+
+### 3.2 context.md（委派上下文）
+
+由 main agent 写入，subagent 读取：
+
+```markdown
+## 任务
+{当前步骤的 Task 描述}
+
+## 项目信息
+- 项目根目录：{project_root}
+- 项目名称：{project_name}
+- 技术栈：{tech_stack}
+
+## 进度文件
+路径：{project_root}/.longhaul/process/RUN-{run-id}.md
+请读取此文件了解完整的项目上下文和当前进度。
+
+## 当前步骤
+Step {current_step} / {total_steps}
+
+## 要求
+1. 只完成上述任务，不做任何额外工作
+2. 完成后更新进度文件中对应步骤：
+   - 状态改为 ✅ done
+   - 填写 Result（限 200 字符）
+3. 验证：确保不引入构建/测试回归
+4. 提交 Git commit，格式："feat(step-{n}): {简短描述}"
+5. 遇到无法解决的问题：
+   - 将步骤状态标记为 🔒 blocked
+   - 在 Error Log 中说明原因
+
+## 验证标准
+{validation_criteria}
+
+## 相关记忆
+{retrieved_memories，限 5 条}
+```
+
+### 3.3 task.json（结构化数据）
+
+```json
+{
+  "task_id": "step-3",
+  "run_id": "RUN-20260413103000-a1b2",
+  "description": "重构委派路由为平台无关架构",
+  "project_root": "/path/to/project",
+  "process_file": ".longhaul/process/RUN-20260413103000-a1b2.md",
+  "step_number": 3,
+  "total_steps": 8,
+  "timeout_minutes": 30,
+  "retry_count": 0,
+  "max_retries": 3,
+  "validation_criteria": ["文件存在", "内容完整"]
+}
+```
+
+### 3.4 status.json（状态信号）
+
+由 subagent 写入，main agent 读取：
+
+```json
+{
+  "task_id": "step-3",
+  "status": "done",
+  "started_at": "2026-04-13T10:45:00Z",
+  "completed_at": "2026-04-13T11:10:00Z",
+  "has_error": false,
+  "result_summary": "完成委派路由重构，移除 OpenClaw 耦合，抽象为 DispatchAdapter 接口",
+  "commit_hash": "abc1234",
+  "files_changed": ["references/delegation-routing.md"]
+}
+```
+
+### 3.5 通信流程
+
+```
+Main Agent                              Subagent
+    │                                       │
+    ├── 1. 创建 dispatch/{id}/ 目录         │
+    ├── 2. 写入 context.md                  │
+    ├── 3. 写入 task.json                   │
+    │                                       │
+    ├── 4. 调用 adapter.dispatch() ──────►  │
+    │                                       ├── 5. 读取 context.md
+    │                                       ├── 6. 读取 task.json
+    │                                       ├── 7. 读取进度文件
+    │                                       │
+    │                                       ├── 8. 执行任务...
+    │                                       │   (独立上下文)
+    │                                       │
+    │                                       ├── 9. 更新进度文件
+    │                                       ├── 10. 写入 result.md
+    │   ◄──────── 11. 写入 status.json ────┤
+    │                                       │
+    ├── 12. 读取 status.json                │
+    ├── 13. 读取 result.md                  │
+    ├── 14. 验证结果                        │
+    └── 15. 更新进度文件                    │
+```
+
+**关键约束**：
+- 步骤 1-4：main agent 在**自己的上下文**中完成
+- 步骤 5-11：subagent 在**独立上下文**中完成
+- 步骤 12-15：main agent 读取文件结果，**不依赖对话历史**
+- 任何时刻，main agent 的上下文中只有当前步骤的信息
+
+---
+
+## 4. 参考适配器实现
+
+以下适配器实现仅供参考，宿主环境可以自行实现或扩展。
+
+### 4.1 OpenClaw Native Subagent（首选）
+
+```yaml
+平台: OpenClaw
+检测: sessions_spawn 可用
+优先级: 1（最高）
+分派:
+  sessions_spawn({
+    task: "读取 {contextPath}/context.md 和 task.json，执行任务",
+    mode: "run",
+    sandbox: "inherit",
+    cleanup: "keep",
+    streamTo: "parent"   # push 通知，零延迟
+  })
+监控: 自动推送完成通知（无需轮询 status.json）
+恢复: 不需要（push 通知保证不丢失）
+优势: 完全隔离 + push 通知 + 动态心跳
+```
+
+### 4.2 Claude Code Agent Tool（首选）
+
+```yaml
+平台: Claude Code
+检测: Agent tool 可用
+优先级: 1（最高）
+分派:
+  Agent({
+    prompt: "读取 {contextPath}/context.md 和 task.json，执行任务。完成后写入 status.json",
+    description: "{task简述}",
+    run_in_background: true
+  })
+⚠️ 关键: 必须使用 Agent tool，不要自己在主上下文中执行！
+监控: 轮询 status.json（Agent tool 无 push 通知）
+恢复: 重新创建 Agent，传入相同 contextPath
+优势: 原生子代理，上下文隔离
+限制: 无 push 通知，无会话恢复
+```
+
+### 4.3 ACP Protocol（跨平台委派）
+
+```yaml
+平台: OpenClaw（委派给外部 Agent）
+检测: acp.allowedAgents 或 acp.defaultAgent 已配置
+优先级: 2（用户指定时提升为 0）
+分派:
+  sessions_spawn({
+    runtime: "acp",
+    agentId: "{target_agent_id}",  # e.g. "claude-code"
+    task: "读取 {contextPath}/context.md，执行任务",
+    mode: "run",
+    cwd: "{project_root}"
+  })
+可用性检测:
+  - 检查 openclaw.json 中 acp.allowedAgents 是否包含目标
+  - 检查 acp.defaultAgent 是否已配置
+  - 不帮用户配置，只检测是否可用
+监控: ACP 完成回调 + 轮询 status.json（双保险）
+恢复: ACP 支持 session resume（中断后可恢复）
+优势: 完全隔离 + 会话恢复 + 可获取输出
+```
+
+### 4.4 CLI 调用 + Hook 回调闭环（v3.5）
+
+```yaml
+平台: OpenClaw（通过 CLI 委派给 Claude Code）
+检测: command_exists("claude") 或 command_exists("codex")
+优先级: 3（用户指定时提升为 0）
+前提条件:
+  - Hook 已配置（longhaul-hook-setup.py --check）
+  - 未配置则自动执行 longhaul-hook-setup.py --auto
+分派:
+  1. 准备 context.md（含 status.json 写入指令，见 §9.4）
+  2. 检查 Hook 配置
+     ├── 就绪 → 继续
+     └── 未就绪 → 自动配置（§9.5）
+  3. 启动 Claude CLI（后台）：
+     claude -p "读取 {contextPath}/context.md，执行任务" \
+       --permission-mode bypassPermissions
+  4. Claude Code 完成后：
+     ├─ Claude Code 写入 .longhaul/dispatch/{id}/status.json
+     ├─ Claude Code Stop Hook 触发
+     ├─ longhaul-notify.py 检测到 status.json
+     └─ 发送 openclaw system event → 主 Agent 被唤醒
+监控:
+  首选: Webhook 推送（零延迟，Claude Code Hook → OpenClaw）
+  兜底: 心跳 tick 轮询 status.json（2 分钟间隔）
+恢复: 重新执行 CLI 命令
+闭环: ✅ 完整（status.json + Hook + Webhook + 心跳兜底）
+详细协议: 见 §9
+```
+
+### 4.5 用户指定委派目标
+
+当用户指定了委派目标时（如 "将代码编写分派给 Claude Code"）：
+
+```
+决策链:
+  1. 解析目标平台 → "claude-code"
+  2. 当前平台是否有 ACP 到该目标？
+     ├── 是 → ACP Protocol (priority=0)
+     └── 否 → 进入 3
+  3. 目标平台 CLI 是否可用？
+     ├── 是 → CLI 调用 (priority=0)
+     └── 否 → 告知用户目标不可用，使用默认委派方式
+```
+
+### 4.6 通用兜底
+
+```yaml
+平台: 任何平台
+检测: 始终可用
+优先级: 99（最后选择）
+分派:
+  - 仅限简单步骤（<3 个文件、<20 行代码）
+  - 主 Agent 在自己上下文中执行
+  - 必须在进度文件 Error Log 中记录降级事件
+监控: 不需要（自己执行）
+```
+
+---
+
+## 5. 委派流程
+
+### 5.1 委派前准备
+
+```
+步骤 1: 更新进度文件
+  - 当前步骤状态 → 🔄 in_progress
+  - 记录 started_at 时间戳
+
+步骤 2: 构建委派上下文
+  - 读取进度文件，提取当前步骤信息
+  - rtk git log --oneline -10
+  - 检索项目记忆（最多 5 条）
+  - 组装 context.md 和 task.json
+
+步骤 3: 写入委派目录
+  - 创建 .longhaul/dispatch/{task-id}/
+  - 写入 context.md、task.json、constraints.md
+```
+
+### 5.2 委派执行
+
+```
+步骤 4: 调用适配器
+  - adapter.dispatch(taskId, contextPath)
+  - 记录 assigned_to（subagent 标识）
+  - 更新进度文件
+
+步骤 5: 启动监控
+  - 心跳 tick 定期检查 status.json
+  - 或等待适配器的完成回调
+```
+
+### 5.3 委派后处理
+
+```
+步骤 6: 读取结果
+  - 读取 status.json → 获取执行状态
+  - 读取 result.md → 获取详细结果（可选）
+  - 读取进度文件 → 检查 subagent 是否已更新
+
+步骤 7: 验证结果
+  - L1: status.json 中 status == "done"
+  - L2: 进度文件中步骤已标记 ✅ done
+  - L3: Git commit 存在（可选）
+  - L4: 构建通过（可选）
+  - L5: 测试通过（可选）
+
+步骤 8: 处理结果
+  成功:
+    - 更新记忆（progress_summary）
+    - 推进到下一步骤
+    - 更新 Next Action
+
+  失败:
+    - 读取错误信息
+    - 按错误类型处理（见 recovery-protocol.md）
+    - 重试或标记失败
+
+步骤 9: 清理
+  - 删除或归档 .longhaul/dispatch/{task-id}/
+  - 调整心跳间隔
+```
+
+---
+
+## 6. 降级策略
+
+### 6.1 降级触发
+
+```
+降级触发条件：
+
+Hard degradation (immediate adapter switch):
+  - Current adapter unavailable (tool does not exist)
+  - Adapter creation failed 2 consecutive times
+  - Platform environment changed
+
+Soft degradation (switch after retry):
+  - Subagent execution timeout → retry once → switch adapter
+  - Validation failed and retries exhausted → switch adapter and retry
+  - Subagent crashed with no response → switch adapter and retry
+```
+
+### 6.2 Degradation Records
+
+```
+Degradation events are recorded to project memory:
+  category: known_issue
+  title: "Adapter degradation: {adapter_name}"
+  content: "Reason: {reason}, Time: {timestamp}"
+```
+
+---
+
+## 7. Integration with Progress Management
+
+Delegation routing is tightly integrated with progress management (process-spec.md):
+
+```
+Delegation Routing ←→ Progress File
+
+Write direction:
+  Before delegation → write step assigned_to, started_at
+  After delegation → write step Result, status flag
+  On failure → write Error Log
+
+Read direction:
+  Before delegation → read Goal, Steps, Context Memory
+  During monitoring → read current_step, Next Action
+  During recovery → read full progress file
+
+File flow:
+  Progress File ──(before delegation)──→ context.md ──(subagent execution)──→ status.json ──(after delegation)──→ Progress File
+```
+
+---
+
+## 8. Knowledge Delegation Pattern (Research → Memory → Production)
+
+### 8.1 Problem Background
+
+When a research task involves a large amount of material, a single read can generate 200K+ tokens of process context, directly overflowing the main Agent's context window. Solution: split the research task into multiple sub-agents, each responsible for a portion, with results stored in the memory store.
+
+### 8.2 Two-Phase Process
+
+```
+┌──────────────────────────────────────────────────────────┐
+│ Phase 1: Research                                         │
+│                                                            │
+│  Main Agent                                                │
+│    ├─ Dispatch Sub Agent A → Research API docs             │
+│    │   └─ memory_store("API endpoint: /v1/users...",       │
+│    │       scope="project:{root}")                         │
+│    ├─ Dispatch Sub Agent B → Research database schema      │
+│    │   └─ memory_store("Table structure: users(id, name...)",│
+│    │       scope="project:{root}")                         │
+│    └─ Dispatch Sub Agent C → Research business logic       │
+│        └─ memory_store("Business rules: permission check flow...",│
+│            scope="project:{root}")                         │
+│                                                            │
+│  Main Agent context overhead: 3 × status.json ≈ 1K tokens ✅│
+│  Memory store: 3 structured findings                       │
+├──────────────────────────────────────────────────────────┤
+│ Phase 2: Production                                       │
+│                                                            │
+│  Main Agent                                                │
+│    └─ Dispatch Sub Agent D → Write code                    │
+│        ├─ memory_recall("API endpoint", scope="project:{root}")
+│        ├─ memory_recall("Table structure", scope="project:{root}")
+│        ├─ memory_recall("Business rules", scope="project:{root}")
+│        └─ Write code based on retrieved results            │
+│                                                            │
+│  Main Agent context overhead: 1 × status.json ≈ 0.3K tokens ✅│
+└──────────────────────────────────────────────────────────┘
+```
+
+### 8.3 Research Sub-agent context.md Template
+
+```markdown
+## Task
+Research {topic}, covering the following aspects:
+- {aspect_1}
+- {aspect_2}
+- {aspect_3}
+
+## Instructions
+1. Read relevant files/documents
+2. Extract key information
+3. Store each key finding in the memory store:
+   memory_store(text="Finding content", scope="project:{project_root}", category="tech_decision")
+4. After completion, count total N findings stored
+
+## Output
+After completion, write to status.json:
+{
+  "status": "done",
+  "result_summary": "Research complete, N findings stored in memory store scope=project:{root}",
+  "memory_count": {N}
+}
+```
+
+### 8.4 Production Sub-agent context.md Template
+
+```markdown
+## Task
+{Production task description}
+
+## Instructions
+1. First retrieve relevant knowledge from the memory store:
+   memory_recall(query="{related topic}", scope="project:{project_root}", limit=5)
+2. Complete the task based on retrieved knowledge
+3. If knowledge is insufficient, describe the missing parts in the task
+
+## Requirements
+- Git commit: "feat(step-{n}): {description}"
+- Ensure no build/test regressions are introduced
+```
+
+### 8.5 Knowledge Delegation Validation
+
+Validation criteria for research steps need to be extended:
+
+| Validation Layer | Content | Pass Condition |
+|--------|------|---------|
+| L1 | status.json | status == "done" |
+| L2 | memory_count | > 0 (at least 1 finding stored) |
+| L3 | Memory store searchable | memory_recall can find corresponding content |
+
+---
+
+## 9. CLI Callback Closed Loop (v3.5)
+
+### 9.1 Problem
+
+| Delegation Method | Completion Notification | Result Retrieval |
+|----------|---------|----------|
+| Native Subagent | ✅ push notification | ✅ Direct read |
+| ACP Protocol | ✅ OpenClaw Sub Agent | ✅ Direct read |
+| CLI invocation | ❌ Don't know when completed | ❌ Output uncontrollable |
+
+CLI mode is the only delegation method without a closed loop. ACP is preferred when available; but when ACP is unavailable, CLI + Hook + Webhook form a closed loop.
+
+### 9.2 Solution: Hook + Webhook Closed Loop
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                 CLI Callback Closed Loop Architecture        │
+│                                                              │
+│  ┌─────────────┐    1. Dispatch task   ┌─────────────────────┐  │
+│  │ OpenClaw    │ ──────────────────→ │ Claude Code (CLI)   │  │
+│  │ Main Agent  │                    │                     │  │
+│  │             │                    │ Executing task...    │  │
+│  │             │                    │                     │  │
+│  │             │  2. Write result file│                     │  │
+│  │             │ ←────────────────── │ .longhaul/dispatch/  │  │
+│  │             │    (status.json)   │   {id}/status.json  │  │
+│  │             │                    │                     │  │
+│  │             │  3. Hook triggers  │                     │  │
+│  │             │ ←────────────────── │ Claude Code Stop    │  │
+│  │             │    (SessionEnd)    │ Hook                │  │
+│  │             │                    └─────────┬───────────┘  │
+│  │             │                              │              │
+│  │             │  4. Webhook wake-up           │              │
+│  │             │ ←──────────────────────────────┘              │
+│  │             │  (openclaw system event)                     │
+│  │             │                                              │
+│  │  5. Validate results                                       │
+│  │  ├─ Read status.json                                      │
+│  │  ├─ Check actual output (Git commit / file changes)       │
+│  │  ├─ Store to project memory                               │
+│  │  └─ Advance to next step                                  │
+│  └─────────────┘                                             │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### 9.3 Three-Layer Guarantee
+
+| Layer | Mechanism | Role |
+|------|------|------|
+| **Layer 1: Status File** | Claude Code writes status.json | Ensures result persistence, can be polled even if Hook fails |
+| **Layer 2: Hook + Webhook** | SessionEnd → openclaw system event | Actively notifies Main Agent, no polling needed |
+| **Layer 3: Heartbeat Polling** | Heartbeat tick checks status.json | Fallback when Hook fails |
+
+### 9.4 Claude Code Side: Result File Protocol
+
+**The following operations are mandatory in context.md for Claude Code to execute:**
+
+```markdown
+## Required Operations After Completion
+
+1. Update the progress file Step {n} status to ✅ done, fill in Result (max 200 characters)
+2. Write status.json (overwrite .longhaul/dispatch/{task-id}/status.json):
+   {
+     "task_id": "{task-id}",
+     "status": "done",
+     "started_at": "{start_time}",
+     "completed_at": "{completion_time}",
+     "has_error": false,
+     "result_summary": "{Brief result description}",
+     "commit_hash": "{git commit hash}",
+     "files_changed": ["{List of changed files}"],
+     "memory_stored": {N},
+     "memory_scope": "project:{project_root}"
+   }
+3. If this is a research task, store findings in memory store (memory_store)
+4. Git commit: "feat(step-{n}): {description}"
+```
+
+**status.json is the core of the entire closed loop**. Claude Code must write this file regardless of whether CLI output is captured.
+
+### 9.5 Claude Code Side: Hook Configuration
+
+**Automatic configuration flow** (executed when longhaul-harness first uses CLI mode):
+
+```
+Step 1: Check if ~/.claude/settings.json already has Stop Hook configured
+  ├── Configured → Check if it includes the longhaul callback script path
+  │   ├── Included → No action needed
+  │   └── Not included → Append Hook entry (do not overwrite existing Hooks)
+  └── Not configured → Create Hook configuration
+
+Step 2: Deploy callback script
+  Path: ~/.claude/hooks/longhaul-notify.py
+  Source: longhaul-harness/scripts/longhaul-notify.py
+
+Step 3: Verify configuration
+  - Check Python executable path
+  - Check openclaw CLI availability
+  - Test sending Wake Event
+```
+
+**Generated ~/.claude/settings.json Hook configuration:**
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "C:\\Python313\\python.exe C:\\Users\\{USER}\\.claude\\hooks\\longhaul-notify.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "C:\\Python313\\python.exe C:\\Users\\{USER}\\.claude\\hooks\\longhaul-notify.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+**Note**: **Append** Hook entries during configuration, **do not overwrite** the user's existing Hook configuration.
+
+### 9.6 OpenClaw Side: Wake Event Handling
+
+When the Claude Code Hook triggers the Webhook, the OpenClaw Main Agent receives a system event:
+
+```
+[Claude Code CLI] longhaul step completion notification
+Task: step-3 (RUN-20260413-xxxx)
+Project: /path/to/project
+Result file: .longhaul/dispatch/step-3/status.json
+```
+
+**Main Agent processing flow:**
+
+```
+function handleCLICallback(event):
+    # 1. Parse event
+    task_id = event.task_id       # e.g. "step-3"
+    run_id = event.run_id         # Get from event or REGISTRY
+    status_file = event.status_file  # .longhaul/dispatch/{task_id}/status.json
+
+    # 2. Read status.json
+    status = read(status_file)
+
+    # 3. Validate result
+    validateResult(task_id, status)
+
+    # 4. Check actual output
+    subagent = spawn({
+        task: "Verify Claude Code actual output: check Git commit, file changes, build status",
+        mode: "run",
+        sandbox: "inherit"
+    })
+    After subagent completes → return validation report
+
+    # 5. Store to project memory
+    if status.memory_stored > 0:
+        # Research task: verify memory store content
+        recall_results = memory_recall(
+            query=status.result_summary,
+            scope=status.memory_scope,
+            limit=3
+        )
+        # Record validation result
+        memory_store(
+            text="Step {task_id} completed, {status.result_summary}, validation passed",
+            scope=status.memory_scope,
+            category="progress_summary"
+        )
+    else:
+        # Non-research task: record progress
+        memory_store(
+            text="Step {task_id} completed, {status.result_summary}",
+            scope="project:{project_root}",
+            category="progress_summary"
+        )
+
+    # 6. Advance to next step
+    advanceToNextStep(process)
+```
+
+### 9.7 回调脚本：longhaul-notify.py
+
+**路径**: `longhaul-harness/scripts/longhaul-notify.py`
+
+脚本职责：
+1. 检测当前工作目录下是否有 `.longhaul/dispatch/*/status.json`
+2. 如果有 → 读取 status.json → 发送 OpenClaw Wake Event
+3. 如果没有 → 静默退出（非 longhaul 任务，不干扰其他 Claude Code Hook）
+
+```python
+# 伪代码
+def main():
+    cwd = get_working_directory()  # 从 stdin 或环境变量
+    
+    # 查找 longhaul 任务
+    dispatch_dir = Path(cwd) / ".longhaul" / "dispatch"
+    if not dispatch_dir.exists():
+        return 0  # 非 longhaul 任务，静默退出
+    
+    # 找到最新的 status.json
+    status_files = list(dispatch_dir.glob("*/status.json"))
+    if not status_files:
+        return 0
+    
+    latest = max(status_files, key=lambda f: f.stat().st_mtime)
+    status = json.loads(latest.read_text())
+    
+    # 发送 Wake Event
+    message = (
+        f"[Claude Code CLI] longhaul 步骤完成通知\n"
+        f"任务: {status['task_id']}\n"
+        f"项目: {cwd}\n"
+        f"结果: {status['result_summary']}\n"
+        f"状态文件: {latest.relative_to(cwd)}"
+    )
+    
+    subprocess.run([
+        "openclaw", "system", "event",
+        "--mode", "now",
+        "--text", message
+    ], timeout=15)
+    
+    return 0
+```
+
+### 9.8 与 claude-code-dispatch 的关系
+
+| 维度 | claude-code-dispatch | longhaul-harness CLI 回调 |
+|------|---------------------|---------------------------|
+| 定位 | 独立的 Claude Code 派发工具 | longhaul 任务编排的一部分 |
+| 结果存储 | `~/.openclaw/data/claude-code-results/` | 项目内 `.longhaul/dispatch/` |
+| Hook 脚本 | `notify-openclaw.py`（通用） | `longhaul-notify.py`（longhaul 专用） |
+| 通知目标 | OpenClaw 主 Agent | OpenClaw 主 Agent → 验证 → 推进步骤 |
+| 复杂度 | 较高（输出捕获、PTY、多种来源） | 较低（只读 status.json + 发 Webhook） |
+
+**longhaul-notify.py 更简洁**：
+- 不需要捕获 CLI 输出（Claude Code 自己写 status.json）
+- 不需要处理多种输出来源（只有 status.json）
+- 不需要 task-meta.json / latest.json / pending-wake.json
+- 一个脚本、一个职责：检测 status.json → 发 Webhook
+
+**共存方式**：两个 Hook 脚本可以共存于 `~/.claude/settings.json` 的同一 Hook 事件中。`longhaul-notify.py` 检测到非 longhaul 任务时静默退出，不影响其他场景。
+
+### 9.9 CLI 适配器更新
+
+更新 §4.4 CLI 适配器配置：
+
+```yaml
+平台: OpenClaw（通过 CLI 委派给 Claude Code）
+检测: command_exists("claude") 或 command_exists("codex")
+优先级: 3（用户指定时提升为 0）
+分派:
+  1. 准备 context.md（含 status.json 写入指令）
+  2. 检查 Hook 配置是否就绪
+     ├── 就绪 → 继续
+     └── 未就绪 → 自动配置（§9.5）
+  3. 启动 Claude CLI:
+     claude -p "读取 {contextPath}/context.md，执行任务" --permission-mode bypassPermissions
+  4. CLI 完成后:
+     ├── Hook 触发 → Webhook → 主 Agent 被唤醒（§9.6）
+     └── Hook 未触发 → 心跳轮询 status.json（兜底）
+监控:
+  首选: Webhook 推送（零延迟）
+  兜底: 心跳 tick 轮询 status.json（2 分钟间隔）
+恢复: 重新执行 CLI 命令
+优势: 完整闭环，主 Agent 无需轮询即可感知完成
+```
